@@ -14,7 +14,7 @@ on:
         default: ''
         type: string
       post_template:
-        description: 'JSON template merged into every post file (platforms, privacy, platform_options, tags...). Empty = vars.POST_TEMPLATE or built-in default'
+        description: 'JSON overrides deep-merged onto the built-in post defaults, e.g. {"platform_options":{"youtube":{"privacy":"public"}}}. Empty = vars.POST_TEMPLATE or defaults only'
         required: false
         default: ''
         type: string
@@ -318,7 +318,7 @@ jobs:
         if: always()
         shell: bash
         env:
-          # Editable post template (JSON). Precedence: workflow input > repo variable > built-in default.
+          # Post overrides (JSON), deep-merged onto the built-in defaults. Precedence: workflow input > repo variable > none.
           POST_TEMPLATE: ${{ inputs.post_template || vars.POST_TEMPLATE || '' }}
         run: |
           set -euo pipefail
@@ -352,6 +352,15 @@ jobs:
                       tags.append(t)
               return tags
 
+          def deep_merge(base, over):
+              out = json.loads(json.dumps(base))
+              for k, v in over.items():
+                  if isinstance(v, dict) and isinstance(out.get(k), dict):
+                      out[k] = deep_merge(out[k], v)
+                  else:
+                      out[k] = v
+              return out
+
           DEFAULT_TEMPLATE = {
               "privacy": "unlisted",
               "platforms": ["youtube", "instagram", "facebook", "tiktok"],
@@ -372,23 +381,17 @@ jobs:
           raw_template = os.environ.get("POST_TEMPLATE", "").strip()
           if raw_template:
               try:
-                  template = json.loads(raw_template)
-                  assert isinstance(template, dict)
+                  overrides = json.loads(raw_template)
+                  assert isinstance(overrides, dict)
               except Exception as e:
                   sys.exit(f"POST_TEMPLATE is not a valid JSON object: {e}")
-              print("Using custom post template")
+              # Overrides are merged onto the defaults: objects merge key by key,
+              # everything else (strings, booleans, lists like platforms/tags) replaces.
+              template = deep_merge(DEFAULT_TEMPLATE, overrides)
+              print(f"Using built-in template with overrides: {json.dumps(overrides, ensure_ascii=False)}")
           else:
               template = DEFAULT_TEMPLATE
               print("Using built-in post template")
-
-          def deep_merge(base, over):
-              out = json.loads(json.dumps(base))
-              for k, v in over.items():
-                  if isinstance(v, dict) and isinstance(out.get(k), dict):
-                      out[k] = deep_merge(out[k], v)
-                  else:
-                      out[k] = v
-              return out
 
           def merge_tags(*lists):
               seen, tags = set(), []
