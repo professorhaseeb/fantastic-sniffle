@@ -318,9 +318,9 @@ jobs:
         if: always()
         shell: bash
         env:
-          # Public base URL where the clips will be served, e.g. https://cdn.example.com/clips
-          # Leave unset to get the path relative to output/ instead.
-          VIDEO_BASE_URL: ${{ vars.VIDEO_BASE_URL }}
+          # Base URL the clips are served from (prefixed to each clip's path under output/).
+          # Override with the repo variable VIDEO_BASE_URL, e.g. https://cdn.example.com/clips
+          VIDEO_BASE_URL: ${{ vars.VIDEO_BASE_URL || 'http://localhost:4000/videos' }}
           # Editable post template (JSON). Precedence: workflow input > repo variable > built-in default.
           POST_TEMPLATE: ${{ inputs.post_template || vars.POST_TEMPLATE || '' }}
         run: |
