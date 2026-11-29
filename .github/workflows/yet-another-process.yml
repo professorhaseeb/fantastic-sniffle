@@ -318,9 +318,6 @@ jobs:
         if: always()
         shell: bash
         env:
-          # Base URL the clips are served from (prefixed to each clip's path under output/).
-          # Override with the repo variable VIDEO_BASE_URL, e.g. https://cdn.example.com/clips
-          VIDEO_BASE_URL: ${{ vars.VIDEO_BASE_URL || 'http://localhost:4000' }}
           # Editable post template (JSON). Precedence: workflow input > repo variable > built-in default.
           POST_TEMPLATE: ${{ inputs.post_template || vars.POST_TEMPLATE || '' }}
         run: |
@@ -328,7 +325,6 @@ jobs:
 
           python3 - <<'PY'
           import glob, json, os, re, sys
-          from urllib.parse import quote
 
           metas = sorted(glob.glob("output/**/*_metadata_with_clips.json", recursive=True),
                          key=os.path.getmtime)
@@ -340,15 +336,13 @@ jobs:
           with open(meta_path, encoding="utf-8") as f:
               data = json.load(f)
 
-          base_url = os.environ.get("VIDEO_BASE_URL", "").strip().rstrip("/")
           out_dir = os.path.join("output", "posts")
           os.makedirs(out_dir, exist_ok=True)
 
-          def video_url(rel_path):
-              # Filenames may contain literal '%', spaces, unicode: encode them so
-              # the URL points at the file exactly as named on disk.
-              enc = quote(rel_path.replace(os.sep, "/"), safe="/")
-              return f"{base_url}/{enc}" if base_url else enc
+          def video_file(rel_path):
+              # Absolute path on the runner (the publisher runs from smp/, so a relative
+              # path would not resolve). rel_path is relative to output/.
+              return os.path.abspath(os.path.join("output", rel_path))
 
           def hashtags(text):
               seen, tags = set(), []
@@ -419,11 +413,17 @@ jobs:
 
               # Template provides everything editable; the per-clip fields below win.
               # Tags = template tags + hashtags found in this clip's description.
+              path = video_file(rel_path)
+              if not os.path.isfile(path):
+                  print(f"  short {i + 1}: file not found ({path}), skipped")
+                  continue
+
               post = deep_merge(template, {
-                  "video_url": video_url(rel_path),
+                  "video_file": path,
                   "title": title[:100],  # YouTube title limit
                   "description": description,
               })
+              post.pop("video_url", None)  # the publisher gets the file, not a URL
               post["tags"] = merge_tags(template.get("tags"), hashtags(description))
 
               # Short, safe filename: post_<N>.json (N = clip number, same as _clip_N)
@@ -431,7 +431,7 @@ jobs:
               with open(out_path, "w", encoding="utf-8") as f:
                   json.dump(post, f, indent=2, ensure_ascii=False)
               written += 1
-              print(f"  short {i + 1}: wrote {out_path} -> {post['video_url']}")
+              print(f"  short {i + 1}: wrote {out_path} -> {post['video_file']}")
 
           print(f"Wrote {written} post file(s) to {out_dir}")
           PY
