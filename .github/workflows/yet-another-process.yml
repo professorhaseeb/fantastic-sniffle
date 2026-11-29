@@ -437,15 +437,24 @@ jobs:
           PY
 
       - name: Publish posts
+        # Best-effort: individual failures are tolerated. The step fails only
+        # when posts exist and EVERY publish call failed (nothing got published).
         shell: bash
         run: |
           set -uo pipefail
           shopt -s nullglob
 
           files=(output/posts/post_*.json)
-          [ "${#files[@]}" -gt 0 ] || { echo "No post files to publish"; exit 1; }
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::warning::No post files to publish"
+            exit 0
+          fi
 
-          PY=$(command -v python || command -v python3)
+          PY=$(command -v python || command -v python3 || true)
+          if [ -z "$PY" ]; then
+            echo "::error::No python found, nothing could be published"
+            exit 1
+          fi
 
           # Export the variables from .env (written from secrets.ENV_FILE) so the publisher
           # sees YOUTUBE_REFRESH_TOKEN etc. Parsed line by line, never eval'd/sourced.
@@ -467,10 +476,13 @@ jobs:
           fi
 
           if [ -f smp/requirements.txt ]; then
-            "$PY" -m pip install --quiet -r smp/requirements.txt
+            "$PY" -m pip install --quiet -r smp/requirements.txt \
+              || echo "::warning::Installing smp requirements failed, trying anyway"
           fi
 
+          OK=0
           FAILED=0
+          RESULTS=""
           for f in "${files[@]}"; do
             export PUBLISH_PAYLOAD_FILE="$PWD/$f"
 
@@ -480,15 +492,34 @@ jobs:
               echo "::group::Publish $f -> $TARGET_PLATFORM"
               if ( cd smp && "$PY" -m publisher --platform "$TARGET_PLATFORM" --payload "$PUBLISH_PAYLOAD_FILE" ); then
                 echo "OK: $f -> $TARGET_PLATFORM"
+                OK=$((OK + 1))
+                RESULTS+="| $(basename "$f") | $TARGET_PLATFORM | succeeded |"$'\n'
               else
-                echo "::error::Publish failed: $f -> $TARGET_PLATFORM"
+                # warning, not error: the pipeline stays green
+                echo "::warning::Publish failed: $f -> $TARGET_PLATFORM"
                 FAILED=$((FAILED + 1))
+                RESULTS+="| $(basename "$f") | $TARGET_PLATFORM | FAILED |"$'\n'
               fi
               echo "::endgroup::"
             done
           done
 
-          [ "$FAILED" -eq 0 ] || { echo "$FAILED publish call(s) failed"; exit 1; }
+          echo "Publish summary: $OK succeeded, $FAILED failed"
+          {
+            echo "### Publish results: $OK succeeded, $FAILED failed"
+            echo
+            echo "| Post | Platform | Result |"
+            echo "| --- | --- | --- |"
+            printf '%s' "$RESULTS"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+          # Fail only if nothing at all was published; any success keeps the pipeline green
+          if [ "$OK" -eq 0 ] && [ "$FAILED" -gt 0 ]; then
+            echo "::error::All $FAILED publish call(s) failed"
+            exit 1
+          fi
+          [ "$FAILED" -eq 0 ] || echo "::warning::$FAILED publish call(s) failed, $OK succeeded"
+          exit 0
 
       - name: Keep generated clips only
         if: always()
