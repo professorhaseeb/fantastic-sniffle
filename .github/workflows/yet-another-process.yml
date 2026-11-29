@@ -13,6 +13,11 @@ on:
         required: false
         default: ''
         type: string
+      post_template:
+        description: 'JSON template merged into every post file (platforms, privacy, platform_options, tags...). Empty = vars.POST_TEMPLATE or built-in default'
+        required: false
+        default: ''
+        type: string
 
   # Optional: run on pushes
   # push:
@@ -40,6 +45,8 @@ jobs:
 
       APP_REPO_URL: https://github.com/mutonby/openshorts.git
       APP_REPO_REF: ${{ inputs.repo_ref || vars.APP_REPO_REF || 'main' }}
+
+      APP_REPO_SMP: https://gitlab.com/cxo/smp.git
 
     steps:
       - name: Clone or pull app repository
@@ -302,6 +309,167 @@ jobs:
           os.replace(tmp, out_path)
           print(f"Wrote {out_path} ({found}/{len(data.get('shorts', []))} shorts have files)")
           PY
+
+      - name: Clone SMP
+        run: |
+          git clone "$APP_REPO_SMP"
+
+      - name: Create per-clip post JSON files
+        if: always()
+        shell: bash
+        env:
+          # Public base URL where the clips will be served, e.g. https://cdn.example.com/clips
+          # Leave unset to get the path relative to output/ instead.
+          VIDEO_BASE_URL: ${{ vars.VIDEO_BASE_URL }}
+          # Editable post template (JSON). Precedence: workflow input > repo variable > built-in default.
+          POST_TEMPLATE: ${{ inputs.post_template || vars.POST_TEMPLATE || '' }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, json, os, re, sys
+          from urllib.parse import quote
+
+          metas = sorted(glob.glob("output/**/*_metadata_with_clips.json", recursive=True),
+                         key=os.path.getmtime)
+          if not metas:
+              print("No *_metadata_with_clips.json found, nothing to do")
+              sys.exit(0)
+
+          meta_path = metas[-1]
+          with open(meta_path, encoding="utf-8") as f:
+              data = json.load(f)
+
+          base_url = os.environ.get("VIDEO_BASE_URL", "").strip().rstrip("/")
+          out_dir = os.path.join("output", "posts")
+          os.makedirs(out_dir, exist_ok=True)
+
+          def video_url(rel_path):
+              # Filenames may contain literal '%', spaces, unicode: encode them so
+              # the URL points at the file exactly as named on disk.
+              enc = quote(rel_path.replace(os.sep, "/"), safe="/")
+              return f"{base_url}/{enc}" if base_url else enc
+
+          def hashtags(text):
+              seen, tags = set(), []
+              for t in re.findall(r"#(\w+)", text or ""):
+                  if t.lower() not in seen:
+                      seen.add(t.lower())
+                      tags.append(t)
+              return tags
+
+          DEFAULT_TEMPLATE = {
+              "privacy": "unlisted",
+              "platforms": ["youtube", "instagram", "facebook", "tiktok"],
+              "platform_options": {
+                  "youtube": {"category_id": "28", "privacy": "unlisted", "made_for_kids": False},
+                  "instagram": {"share_to_feed": True},
+                  "facebook": {"page_id": None},
+                  "tiktok": {
+                      "privacy_level": "SELF_ONLY",
+                      "is_aigc": True,
+                      "disable_comment": False,
+                      "disable_duet": False,
+                      "disable_stitch": False,
+                  },
+              },
+          }
+
+          raw_template = os.environ.get("POST_TEMPLATE", "").strip()
+          if raw_template:
+              try:
+                  template = json.loads(raw_template)
+                  assert isinstance(template, dict)
+              except Exception as e:
+                  sys.exit(f"POST_TEMPLATE is not a valid JSON object: {e}")
+              print("Using custom post template")
+          else:
+              template = DEFAULT_TEMPLATE
+              print("Using built-in post template")
+
+          def deep_merge(base, over):
+              out = json.loads(json.dumps(base))
+              for k, v in over.items():
+                  if isinstance(v, dict) and isinstance(out.get(k), dict):
+                      out[k] = deep_merge(out[k], v)
+                  else:
+                      out[k] = v
+              return out
+
+          def merge_tags(*lists):
+              seen, tags = set(), []
+              for lst in lists:
+                  for t in (lst or []):
+                      if str(t).lower() not in seen:
+                          seen.add(str(t).lower())
+                          tags.append(t)
+              return tags
+
+          written = 0
+          for i, short in enumerate(data.get("shorts", [])):
+              # Prefer the captioned/hooked file, fall back to the clean reframe.
+              rel_path = short.get("subtitled_clip") or short.get("clip")
+              if not rel_path:
+                  print(f"  short {i + 1}: no clip file, skipped")
+                  continue
+
+              title = (short.get("video_title_for_youtube_short") or f"Clip {i + 1}").strip()
+              description = (short.get("video_description_for_instagram")
+                             or short.get("video_description_for_tiktok") or title).strip()
+
+              # Template provides everything editable; the per-clip fields below win.
+              # Tags = template tags + hashtags found in this clip's description.
+              post = deep_merge(template, {
+                  "video_url": video_url(rel_path),
+                  "title": title[:100],  # YouTube title limit
+                  "description": description,
+              })
+              post["tags"] = merge_tags(template.get("tags"), hashtags(description))
+
+              # Short, safe filename: post_<N>.json (N = clip number, same as _clip_N)
+              out_path = os.path.join(out_dir, f"post_{i + 1}.json")
+              with open(out_path, "w", encoding="utf-8") as f:
+                  json.dump(post, f, indent=2, ensure_ascii=False)
+              written += 1
+              print(f"  short {i + 1}: wrote {out_path} -> {post['video_url']}")
+
+          print(f"Wrote {written} post file(s) to {out_dir}")
+          PY
+
+      - name: Publish posts
+        shell: bash
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+
+          files=(output/posts/post_*.json)
+          [ "${#files[@]}" -gt 0 ] || { echo "No post files to publish"; exit 1; }
+
+          PY=$(command -v python || command -v python3)
+
+          if [ -f smp/requirements.txt ]; then
+            "$PY" -m pip install --quiet -r smp/requirements.txt
+          fi
+
+          FAILED=0
+          for f in "${files[@]}"; do
+            export PUBLISH_PAYLOAD_FILE="$PWD/$f"
+
+            # The publisher takes one platform per call: run it once per platform in the payload
+            for TARGET_PLATFORM in $(jq -r '.platforms[]' "$f"); do
+              export TARGET_PLATFORM
+              echo "::group::Publish $f -> $TARGET_PLATFORM"
+              if ( cd smp && "$PY" -m publisher --platform "$TARGET_PLATFORM" --payload "$PUBLISH_PAYLOAD_FILE" ); then
+                echo "OK: $f -> $TARGET_PLATFORM"
+              else
+                echo "::error::Publish failed: $f -> $TARGET_PLATFORM"
+                FAILED=$((FAILED + 1))
+              fi
+              echo "::endgroup::"
+            done
+          done
+
+          [ "$FAILED" -eq 0 ] || { echo "$FAILED publish call(s) failed"; exit 1; }
 
       - name: Keep generated clips only
         if: always()
