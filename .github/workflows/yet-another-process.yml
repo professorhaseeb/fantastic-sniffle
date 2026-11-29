@@ -362,10 +362,10 @@ jobs:
               return out
 
           DEFAULT_TEMPLATE = {
-              "privacy": "unlisted",
+              "privacy": "public",
               "platforms": ["youtube", "instagram", "facebook", "tiktok"],
               "platform_options": {
-                  "youtube": {"category_id": "28", "privacy": "unlisted", "made_for_kids": False},
+                  "youtube": {"category_id": "28", "privacy": "public", "made_for_kids": False},
                   "instagram": {"share_to_feed": True},
                   "facebook": {"page_id": None},
                   "tiktok": {
