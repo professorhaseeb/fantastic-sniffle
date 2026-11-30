@@ -18,6 +18,11 @@ on:
         required: false
         default: 'https://gitlab.com/cxo/smp.git'
         type: string
+      script_repo:
+        description: Repo url for scripts
+        required: false
+        default: 'https://gitlab.com/cxo/clipper-scripts.git'
+        type: string
       llm_gateway:
         description: compose file for llm gateway
         required: false
@@ -61,7 +66,7 @@ jobs:
       APP_LLM_GATEWAY: ${{ inputs.llm_gateway }}
 
       # Scripts repo (cloned below). Set vars.SCRIPTS_REPO_URL to the repo that holds the scripts/ folder.
-      SCRIPTS_REPO_URL: ${{ vars.SCRIPTS_REPO_URL }}
+      SCRIPTS_REPO_URL: ${{ inputs.script_repo }}
       SCRIPTS_REPO_REF: ${{ vars.SCRIPTS_REPO_REF || 'main' }}
 
     steps:
