@@ -8,11 +8,22 @@ on:
         required: false
         default: '{"hello":"world"}'
         type: string
-      repo_ref:
-        description: Branch, tag or commit of the app repo to test (defaults to vars.APP_REPO_REF or main)
+      clipping_repo_url:
+        description: Repo url for clipping
         required: false
-        default: ''
+        default: 'https://github.com/mutonby/openshorts.git'
         type: string
+      smp_repo:
+        description: Repo url for smp
+        required: false
+        default: 'https://gitlab.com/cxo/smp.git'
+        type: string
+      llm_gateway:
+        description: compose file for llm gateway
+        required: false
+        default: 'https://gitlab.com/-/snippets/6095277/raw/main/docker-compose.gateway.yml'
+        type: string
+
       post_template:
         description: 'JSON overrides deep-merged onto the built-in post defaults, e.g. {"platform_options":{"youtube":{"privacy":"public"}}}. Empty = vars.POST_TEMPLATE or defaults only'
         required: false
@@ -43,491 +54,82 @@ jobs:
 
       POST_BODY: ${{ inputs.post_body || '{"hello":"world"}' }}
 
-      APP_REPO_URL: https://github.com/mutonby/openshorts.git
-      APP_REPO_REF: ${{ inputs.repo_ref || vars.APP_REPO_REF || 'main' }}
+      APP_REPO_URL: ${{ inputs.clipping_repo_url }}
+      APP_REPO_REF: ${{ vars.APP_REPO_REF || 'main' }}
 
-      APP_REPO_SMP: https://gitlab.com/cxo/smp.git
+      APP_REPO_SMP: ${{ inputs.smp_repo }}
+      APP_LLM_GATEWAY: ${{ inputs.llm_gateway }}
+
+      # Scripts repo (cloned below). Set vars.SCRIPTS_REPO_URL to the repo that holds the scripts/ folder.
+      SCRIPTS_REPO_URL: ${{ vars.SCRIPTS_REPO_URL }}
+      SCRIPTS_REPO_REF: ${{ vars.SCRIPTS_REPO_REF || 'main' }}
 
     steps:
-      - name: Clone or pull app repository
+      # Clone the scripts repo into its own dir (separate from the cloned ./app directory)
+      # and point SCRIPTS at its scripts/ folder for all later steps.
+      - name: Clone scripts repository
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
+          [ -n "$SCRIPTS_REPO_URL" ] || { echo "vars.SCRIPTS_REPO_URL is not set"; exit 1; }
 
-          if [ -d app/.git ]; then
-            echo "Existing clone found, updating..."
-            git -C app remote set-url origin "$APP_REPO_URL"
-          else
-            echo "Cloning ${APP_REPO_URL} @ ${APP_REPO_REF}..."
-            git init app
-            git -C app remote add origin "$APP_REPO_URL"
-          fi
+          git init scripts-repo
+          git -C scripts-repo remote add origin "$SCRIPTS_REPO_URL"
+          git -C scripts-repo fetch --depth 1 origin "$SCRIPTS_REPO_REF"
+          git -C scripts-repo checkout --force FETCH_HEAD
 
-          git -C app fetch --depth 1 origin "$APP_REPO_REF"
-          git -C app checkout --force FETCH_HEAD
+          test -d scripts-repo/scripts || { echo "scripts/ folder not found in scripts repo"; exit 1; }
+          echo "SCRIPTS=${GITHUB_WORKSPACE}/scripts-repo/scripts" >> "$GITHUB_ENV"
 
-          echo "Checked out $(git -C app rev-parse --short HEAD)"
-          test -f app/docker-compose.yml || { echo "docker-compose.yml not found in repo"; exit 1; }
+      - name: Clone or pull app repository
+        working-directory: ${{ github.workspace }}
+        run: bash "$SCRIPTS/01_clone_app.sh"
 
       - name: Configure Docker
-        run: |
-          docker version
-          docker compose version
+        run: bash "$SCRIPTS/02_configure_docker.sh"
 
       - name: Download input file
-        shell: bash
         env:
           DOWNLOAD_AUTH_HEADER: ${{ secrets.DOWNLOAD_AUTH_HEADER }}
-        run: |
-          set -euo pipefail
-
-          URL=$(echo "$POST_BODY" | jq -r '.url // empty')
-          [ -n "$URL" ] || { echo "No 'url' in POST_BODY"; exit 1; }
-
-          mkdir -p downloads
-
-          case "$URL" in
-            *youtube.com/*|*youtu.be/*)
-              echo "YouTube URL, downloading with yt-dlp..."
-              python3 -m pip install --quiet --user yt-dlp
-              python3 -m yt_dlp -f "bv*+ba/b" --merge-output-format mp4 \
-                -o "downloads/input.%(ext)s" "$URL"
-              ;;
-            *)
-              echo "Downloading with curl..."
-              NAME=$(basename "${URL%%\?*}")
-              [ -n "$NAME" ] && [ "$NAME" != "/" ] || NAME="input.bin"
-
-              # Optional auth: DOWNLOAD_AUTH_HEADER holds the full header line,
-              # e.g. "Authorization: Bearer abc123" or "X-API-Key: abc123"
-              AUTH_ARGS=()
-              if [ -n "${DOWNLOAD_AUTH_HEADER:-}" ]; then
-                AUTH_ARGS=(-H "$DOWNLOAD_AUTH_HEADER")
-              fi
-
-              curl -fSL --retry 3 --retry-delay 2 \
-                "${AUTH_ARGS[@]}" \
-                -o "downloads/$NAME" "$URL"
-              ;;
-          esac
-
-          # Expose the downloaded file (relative to the repo dir) to later steps
-          FILE=$(find downloads -type f | head -n 1)
-          [ -n "$FILE" ] || { echo "Download produced no file"; exit 1; }
-
-          echo "DOWNLOADED_FILE=$FILE" >> "$GITHUB_ENV"
-          ls -lh downloads
+        run: bash "$SCRIPTS/03_download_input.sh"
 
       - name: Prepare environment
-        run: |
-          printf '%s\n' "$ENV_FILE" > .env
         env:
           ENV_FILE: ${{ secrets.ENV_FILE }}
+        run: bash "$SCRIPTS/04_prepare_env.sh"
 
       - name: Start LLM Gateway
-        run: |
-            set -euo pipefail
-
-            curl -fsSL --retry 3 --retry-delay 2 \
-            -o docker-compose.gateway.yml \
-            "https://gitlab.com/-/snippets/6095277/raw/main/docker-compose.gateway.yml"
-
-            docker compose -f docker-compose.gateway.yml up -d
+        run: bash "$SCRIPTS/05_start_gateway.sh"
 
       - name: Prepare output directories
-        run: |
-          mkdir -p ./output/thumbnails ./uploads ./downloads
-          touch ./output/.instance
-
-          # The compose file bind-mounts the whole repo (.:/app). The checkout is owned by the
-          # runner user, so a container user with a different uid can't write anywhere under
-          # /app (uploads, .config, output...). Make the checkout writable for everyone.
-          chmod -R a+rwX .
+        run: bash "$SCRIPTS/06_prepare_output_dirs.sh"
 
       - name: Start Docker Compose
-        run: |
-          docker compose up -d
+        run: bash "$SCRIPTS/07_start_compose.sh"
 
       - name: Wait for backend and process job
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          NET="${COMPOSE_PROJECT_NAME}_default"
-
-          echo "Waiting for backend..."
-
-          READY=0
-
-          for i in $(seq 1 30); do
-            if docker run --rm --network "$NET" curlimages/curl \
-                 -s -o /dev/null --max-time 3 "$TARGET_URL/"; then
-              echo "Backend is up after ${i} attempt(s)"
-              READY=1
-              break
-            fi
-
-            sleep 2
-          done
-
-          if [ "$READY" -ne 1 ]; then
-            echo "Backend did not become ready in time"
-            docker compose ps
-            docker compose logs --tail=100
-            exit 1
-          fi
-
-          echo "Sending POST..."
-
-          # Multipart form: the downloaded file goes in "file"; "url" is dropped and every
-          # other key of POST_BODY becomes a plain form field (--form-string = no @ or < parsing)
-          FORM_ARGS=()
-          while IFS= read -r line; do
-            FORM_ARGS+=(--form-string "$line")
-          done < <(echo "$POST_BODY" | jq -r \
-            'to_entries[] | select(.key != "url") | "\(.key)=\(.value | tostring)"')
-
-          FILE_NAME=$(basename "$DOWNLOADED_FILE")
-
-          RESPONSE=$(docker run --rm --network "$NET" \
-            -v "$PWD/downloads:/downloads:ro" \
-            curlimages/curl \
-            -sS --fail-with-body \
-            -X POST "$TARGET_URL/api/process" \
-            -F "file=@\"/downloads/${FILE_NAME}\"" \
-            "${FORM_ARGS[@]}")
-
-          echo "$RESPONSE"
-
-          ID=$(echo "$RESPONSE" | jq -r '.job_id // .id // empty')
-
-          if [ -z "$ID" ]; then
-            echo "No job id in response, cannot track completion"
-            exit 1
-          fi
-
-          echo "Queued job $ID, waiting for it to finish..."
-
-          DEADLINE=$(( $(date +%s) + COMPLETION_TIMEOUT ))
-
-          while :; do
-
-            STATUS=$(docker run --rm --network "$NET" curlimages/curl \
-              -sS --max-time 5 "$TARGET_URL/api/status/$ID" \
-              | jq -r '.status // empty' || true)
-
-            echo "Status: ${STATUS:-unknown}"
-
-            docker compose logs \
-              --no-color \
-              --no-log-prefix \
-              --tail=15 backend || true
-
-            case "$STATUS" in
-              completed)
-                echo "Job $ID finished successfully"
-                break
-                ;;
-
-              failed|error|cancelled)
-                echo "Job $ID failed"
-                docker compose logs --tail=200
-                exit 1
-                ;;
-            esac
-
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              echo "Timed out after ${COMPLETION_TIMEOUT}s waiting for job $ID"
-              docker compose logs --tail=200
-              exit 1
-            fi
-
-            sleep 5
-          done
+        run: bash "$SCRIPTS/08_wait_and_process.sh"
 
       - name: Create metadata file with clip filenames
         if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # The backend container writes output/<job_id>/ as root, so the runner
-          # user can read it but not create files there. Take ownership first
-          # (this also lets the later "Keep generated clips only" cleanup delete).
-          sudo chown -R "$(id -u):$(id -g)" output || sudo chmod -R a+rwX output
-
-          # Clips are <stem>_clip_N.mp4 (clean reframe) and, after captions/hook,
-          # subtitled_<ts>_[hooked_<ts>_]<stem>_clip_N.mp4. N = shorts index + 1.
-          python3 - <<'PY'
-          import glob, json, os, sys
-
-          # Layout: output/<job_id>_<title>_metadata.json. The prefix
-          # "<job_id>_<title>" is also the stem of every clip of this job.
-          metas = sorted(glob.glob("output/**/*_metadata.json", recursive=True),
-                         key=os.path.getmtime)
-          if not metas:
-              print("No *_metadata.json found, nothing to update")
-              sys.exit(0)
-
-          meta_path = metas[-1]
-          base = os.path.basename(meta_path)[: -len("_metadata.json")]
-          print(f"Metadata: {meta_path} (stem: {base})")
-
-          with open(meta_path, encoding="utf-8") as f:
-              data = json.load(f)
-
-          # Index every mp4 under output/ once (clips normally sit next to the
-          # metadata, but a per-job subfolder is handled too).
-          mp4s = [p for p in glob.glob("output/**/*.mp4", recursive=True)
-                  if os.path.getsize(p) > 0]
-
-          def rel(path):
-              # relative to output/, matching the uploaded artifact layout
-              return os.path.relpath(path, "output")
-
-          found = 0
-          for i, short in enumerate(data.get("shorts", [])):
-              clean_name = f"{base}_clip_{i + 1}.mp4"
-
-              # Clean reframe: exact filename (clip_1 never matches clip_11).
-              clean = [p for p in mp4s if os.path.basename(p) == clean_name]
-              # Captioned: subtitled_<ts>_<clean>, also subtitled_<ts>_hooked_<ts>_<clean>.
-              subs = [p for p in mp4s
-                      if os.path.basename(p).startswith("subtitled_")
-                      and os.path.basename(p).endswith("_" + clean_name)]
-
-              short["clip"] = rel(max(clean, key=os.path.getmtime)) if clean else None
-              short["subtitled_clip"] = rel(max(subs, key=os.path.getmtime)) if subs else None
-              found += bool(clean or subs)
-              print(f"  short {i + 1}: clip={short['clip']} subtitled_clip={short['subtitled_clip']}")
-
-          # Write a NEW file next to the original; the original stays untouched.
-          out_path = meta_path[: -len("_metadata.json")] + "_metadata_with_clips.json"
-          tmp = out_path + ".tmp"
-          with open(tmp, "w", encoding="utf-8") as f:
-              json.dump(data, f, indent=2, ensure_ascii=False)
-          os.replace(tmp, out_path)
-          print(f"Wrote {out_path} ({found}/{len(data.get('shorts', []))} shorts have files)")
-          PY
+        run: bash "$SCRIPTS/09_create_metadata.sh"
 
       - name: Clone SMP
-        run: |
-          git clone "$APP_REPO_SMP"
+        run: bash "$SCRIPTS/10_clone_smp.sh"
 
       - name: Create per-clip post JSON files
         if: always()
-        shell: bash
         env:
-          # Post overrides (JSON), deep-merged onto the built-in defaults. Precedence: workflow input > repo variable > none.
+          # Precedence: workflow input > repo variable > none
           POST_TEMPLATE: ${{ inputs.post_template || vars.POST_TEMPLATE || '' }}
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import glob, json, os, re, sys
-
-          metas = sorted(glob.glob("output/**/*_metadata_with_clips.json", recursive=True),
-                         key=os.path.getmtime)
-          if not metas:
-              print("No *_metadata_with_clips.json found, nothing to do")
-              sys.exit(0)
-
-          meta_path = metas[-1]
-          with open(meta_path, encoding="utf-8") as f:
-              data = json.load(f)
-
-          out_dir = os.path.join("output", "posts")
-          os.makedirs(out_dir, exist_ok=True)
-
-          def video_file(rel_path):
-              # Absolute path on the runner (the publisher runs from smp/, so a relative
-              # path would not resolve). rel_path is relative to output/.
-              return os.path.abspath(os.path.join("output", rel_path))
-
-          def hashtags(text):
-              seen, tags = set(), []
-              for t in re.findall(r"#(\w+)", text or ""):
-                  if t.lower() not in seen:
-                      seen.add(t.lower())
-                      tags.append(t)
-              return tags
-
-          def deep_merge(base, over):
-              out = json.loads(json.dumps(base))
-              for k, v in over.items():
-                  if isinstance(v, dict) and isinstance(out.get(k), dict):
-                      out[k] = deep_merge(out[k], v)
-                  else:
-                      out[k] = v
-              return out
-
-          DEFAULT_TEMPLATE = {
-              "privacy": "public",
-              "platforms": ["youtube", "instagram", "facebook", "tiktok"],
-              "platform_options": {
-                  "youtube": {"category_id": "28", "privacy": "public", "made_for_kids": False},
-                  "instagram": {"share_to_feed": True},
-                  "facebook": {"page_id": None},
-                  "tiktok": {
-                      "privacy_level": "SELF_ONLY",
-                      "is_aigc": True,
-                      "disable_comment": False,
-                      "disable_duet": False,
-                      "disable_stitch": False,
-                  },
-              },
-          }
-
-          raw_template = os.environ.get("POST_TEMPLATE", "").strip()
-          if raw_template:
-              try:
-                  overrides = json.loads(raw_template)
-                  assert isinstance(overrides, dict)
-              except Exception as e:
-                  sys.exit(f"POST_TEMPLATE is not a valid JSON object: {e}")
-              # Overrides are merged onto the defaults: objects merge key by key,
-              # everything else (strings, booleans, lists like platforms/tags) replaces.
-              template = deep_merge(DEFAULT_TEMPLATE, overrides)
-              print(f"Using built-in template with overrides: {json.dumps(overrides, ensure_ascii=False)}")
-          else:
-              template = DEFAULT_TEMPLATE
-              print("Using built-in post template")
-
-          def merge_tags(*lists):
-              seen, tags = set(), []
-              for lst in lists:
-                  for t in (lst or []):
-                      if str(t).lower() not in seen:
-                          seen.add(str(t).lower())
-                          tags.append(t)
-              return tags
-
-          written = 0
-          for i, short in enumerate(data.get("shorts", [])):
-              # Prefer the captioned/hooked file, fall back to the clean reframe.
-              rel_path = short.get("subtitled_clip") or short.get("clip")
-              if not rel_path:
-                  print(f"  short {i + 1}: no clip file, skipped")
-                  continue
-
-              title = (short.get("video_title_for_youtube_short") or f"Clip {i + 1}").strip()
-              description = (short.get("video_description_for_instagram")
-                             or short.get("video_description_for_tiktok") or title).strip()
-
-              # Template provides everything editable; the per-clip fields below win.
-              # Tags = template tags + hashtags found in this clip's description.
-              path = video_file(rel_path)
-              if not os.path.isfile(path):
-                  print(f"  short {i + 1}: file not found ({path}), skipped")
-                  continue
-
-              post = deep_merge(template, {
-                  "video_file": path,
-                  "title": title[:100],  # YouTube title limit
-                  "description": description,
-              })
-              post.pop("video_url", None)  # the publisher gets the file, not a URL
-              post["tags"] = merge_tags(template.get("tags"), hashtags(description))
-
-              # Short, safe filename: post_<N>.json (N = clip number, same as _clip_N)
-              out_path = os.path.join(out_dir, f"post_{i + 1}.json")
-              with open(out_path, "w", encoding="utf-8") as f:
-                  json.dump(post, f, indent=2, ensure_ascii=False)
-              written += 1
-              print(f"  short {i + 1}: wrote {out_path} -> {post['video_file']}")
-
-          print(f"Wrote {written} post file(s) to {out_dir}")
-          PY
+        run: bash "$SCRIPTS/11_create_post_files.sh"
 
       - name: Publish posts
-        # Best-effort: individual failures are tolerated. The step fails only
-        # when posts exist and EVERY publish call failed (nothing got published).
-        shell: bash
-        run: |
-          set -uo pipefail
-          shopt -s nullglob
-
-          files=(output/posts/post_*.json)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::warning::No post files to publish"
-            exit 0
-          fi
-
-          PY=$(command -v python || command -v python3 || true)
-          if [ -z "$PY" ]; then
-            echo "::error::No python found, nothing could be published"
-            exit 1
-          fi
-
-          # Export the variables from .env (written from secrets.ENV_FILE) so the publisher
-          # sees YOUTUBE_REFRESH_TOKEN etc. Parsed line by line, never eval'd/sourced.
-          if [ -f .env ]; then
-            while IFS= read -r line || [ -n "$line" ]; do
-              line="${line%$'\r'}"
-              case "$line" in ''|'#'*) continue ;; esac
-              line="${line#export }"
-              key="${line%%=*}"
-              val="${line#*=}"
-              [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-              if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then
-                val="${BASH_REMATCH[1]}"
-              fi
-              export "$key=$val"
-            done < .env
-          else
-            echo "::warning::.env not found, publisher credentials may be missing"
-          fi
-
-          if [ -f smp/requirements.txt ]; then
-            "$PY" -m pip install --quiet -r smp/requirements.txt \
-              || echo "::warning::Installing smp requirements failed, trying anyway"
-          fi
-
-          OK=0
-          FAILED=0
-          RESULTS=""
-          for f in "${files[@]}"; do
-            export PUBLISH_PAYLOAD_FILE="$PWD/$f"
-
-            # The publisher takes one platform per call: run it once per platform in the payload
-            for TARGET_PLATFORM in $(jq -r '.platforms[]' "$f"); do
-              export TARGET_PLATFORM
-              echo "::group::Publish $f -> $TARGET_PLATFORM"
-              if ( cd smp && "$PY" -m publisher --platform "$TARGET_PLATFORM" --payload "$PUBLISH_PAYLOAD_FILE" ); then
-                echo "OK: $f -> $TARGET_PLATFORM"
-                OK=$((OK + 1))
-                RESULTS+="| $(basename "$f") | $TARGET_PLATFORM | succeeded |"$'\n'
-              else
-                # warning, not error: the pipeline stays green
-                echo "::warning::Publish failed: $f -> $TARGET_PLATFORM"
-                FAILED=$((FAILED + 1))
-                RESULTS+="| $(basename "$f") | $TARGET_PLATFORM | FAILED |"$'\n'
-              fi
-              echo "::endgroup::"
-            done
-          done
-
-          echo "Publish summary: $OK succeeded, $FAILED failed"
-          {
-            echo "### Publish results: $OK succeeded, $FAILED failed"
-            echo
-            echo "| Post | Platform | Result |"
-            echo "| --- | --- | --- |"
-            printf '%s' "$RESULTS"
-          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-
-          # Fail only if nothing at all was published; any success keeps the pipeline green
-          if [ "$OK" -eq 0 ] && [ "$FAILED" -gt 0 ]; then
-            echo "::error::All $FAILED publish call(s) failed"
-            exit 1
-          fi
-          [ "$FAILED" -eq 0 ] || echo "::warning::$FAILED publish call(s) failed, $OK succeeded"
-          exit 0
+        run: bash "$SCRIPTS/12_publish_posts.sh"
 
       - name: Keep generated clips only
         if: always()
-        run: |
-          find output -type f -name '*.mp4' ! -name '*clip*' -delete || true
+        run: bash "$SCRIPTS/13_keep_clips_only.sh"
 
       - name: Upload generated clips
         if: always()
@@ -540,10 +142,8 @@ jobs:
 
       - name: Collect Docker logs
         if: always()
-        run: |
-          docker compose logs --tail=200 || true
+        run: bash "$SCRIPTS/14_collect_logs.sh"
 
       - name: Cleanup Docker Compose
         if: always()
-        run: |
-          docker compose down -v --remove-orphans || true
+        run: bash "$SCRIPTS/15_cleanup.sh"
