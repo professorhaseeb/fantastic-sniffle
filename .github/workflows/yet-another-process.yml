@@ -83,8 +83,9 @@ jobs:
           git -C scripts-repo fetch --depth 1 origin "$SCRIPTS_REPO_REF"
           git -C scripts-repo checkout --force FETCH_HEAD
 
-          test -d scripts-repo/scripts || { echo "scripts/ folder not found in scripts repo"; exit 1; }
-          echo "SCRIPTS=${GITHUB_WORKSPACE}/scripts-repo/scripts" >> "$GITHUB_ENV"
+          # Scripts sit at the root of the scripts repo
+          test -f scripts-repo/01_clone_app.sh || { echo "01_clone_app.sh not found at the root of the scripts repo"; exit 1; }
+          echo "SCRIPTS=${GITHUB_WORKSPACE}/scripts-repo" >> "$GITHUB_ENV"
 
       - name: Clone or pull app repository
         working-directory: ${{ github.workspace }}
